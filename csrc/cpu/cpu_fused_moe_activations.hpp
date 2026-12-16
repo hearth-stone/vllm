@@ -6,6 +6,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <optional>
 #include <string>
 
 #include "cpu/cpu_arch_macros.h"
@@ -100,15 +101,18 @@ void swigluoai_and_mul(float* __restrict__ input, scalar_t* __restrict__ output,
   }
 }
 
-template <typename scalar_t>
+template <bool has_clamp, typename scalar_t>
 void silu_and_mul(float* __restrict__ input, scalar_t* __restrict__ output,
                   const int32_t m_size, const int32_t n_size,
-                  const int32_t input_stride, const int32_t output_stride) {
+                  const int32_t input_stride, const int32_t output_stride,
+                  const float clamp_limit) {
   using scalar_vec_t = typename cpu_utils::VecTypeTrait<scalar_t>::vec_t;
   const int32_t dim = n_size / 2;
   float* __restrict__ gate = input;
   float* __restrict__ up = input + dim;
   vec_op::FP32Vec16 one_vec(1.0);
+  const vec_op::FP32Vec16 limit(clamp_limit);
+  const vec_op::FP32Vec16 neg_limit(-clamp_limit);
 
   DEFINE_CPU_FUSED_MOE_EXP
 
@@ -116,6 +120,10 @@ void silu_and_mul(float* __restrict__ input, scalar_t* __restrict__ output,
     for (int32_t n = 0; n < dim; n += 16) {
       vec_op::FP32Vec16 gate_vec(gate + n);
       vec_op::FP32Vec16 up_vec(up + n);
+      if constexpr (has_clamp) {
+        gate_vec = gate_vec.min(limit);
+        up_vec = up_vec.clamp(neg_limit, limit);
+      }
       auto sigmoid_vec = one_vec / (one_vec + fast_exp(-gate_vec));
       auto silu = gate_vec * sigmoid_vec;
       auto gated_output_fp32 = up_vec * silu;
@@ -216,13 +224,20 @@ FORCE_INLINE void apply_gated_act(const FusedMOEAct act,
                                   scalar_t* __restrict__ output,
                                   const int32_t m, const int32_t n,
                                   const int32_t input_stride,
-                                  const int32_t output_stride) {
+                                  const int32_t output_stride,
+                                  const std::optional<float> clamp_limit) {
   switch (act) {
     case FusedMOEAct::SwigluOAIAndMul:
       swigluoai_and_mul(input, output, m, n, input_stride, output_stride);
       return;
     case FusedMOEAct::SiluAndMul:
-      silu_and_mul(input, output, m, n, input_stride, output_stride);
+      if (clamp_limit.has_value()) {
+        silu_and_mul<true>(input, output, m, n, input_stride, output_stride,
+                           *clamp_limit);
+      } else {
+        silu_and_mul<false>(input, output, m, n, input_stride, output_stride,
+                            0.0f);
+      }
       return;
     case FusedMOEAct::GeluAndMul:
       gelu_and_mul(input, output, m, n, input_stride, output_stride);

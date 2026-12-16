@@ -1657,6 +1657,7 @@ def cpu_fused_moe(
     act: str,
     isa: str,
     skip_weighted: bool = False,
+    clamp_limit: float | None = None,
 ) -> None:
     torch.ops._C.cpu_fused_moe(
         out,
@@ -1670,6 +1671,7 @@ def cpu_fused_moe(
         skip_weighted,
         act,
         isa,
+        clamp_limit,
     )
 
 
@@ -1687,6 +1689,7 @@ def cpu_fused_moe_int8(
     act: str,
     isa: str,
     skip_weighted: bool = False,
+    clamp_limit: float | None = None,
 ) -> None:
     torch.ops._C.cpu_fused_moe_int8(
         out,
@@ -1702,4 +1705,5 @@ def cpu_fused_moe_int8(
         skip_weighted,
         act,
         isa,
+        clamp_limit,
     )

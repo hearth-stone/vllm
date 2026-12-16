@@ -297,7 +297,7 @@ def silu_and_mul_with_clamp(
     topk_ids: torch.Tensor | None = None,
     expert_map: torch.Tensor | None = None,
 ) -> None:
-    if current_platform.is_xpu():
+    if current_platform.is_xpu() or current_platform.is_cpu():
         d = input.shape[-1] // 2
         gate = torch.clamp(input[..., :d], max=clamp_limit)
         up = torch.clamp(input[..., d:], min=-clamp_limit, max=clamp_limit)

@@ -13,7 +13,11 @@ from vllm._cpu_ops import (
     cpu_prepack_moe_weight,
     cpu_prepack_moe_weight_int8,
 )
-from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+from vllm.model_executor.layers.fused_moe.activation import (
+    ApplyMoEActivationConfig,
+    MoEActivation,
+    apply_moe_activation,
+)
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
     FusedMoEParallelConfig,
@@ -23,13 +27,18 @@ from vllm.model_executor.layers.fused_moe.config import (
     int8_w8a8_moe_quant_config,
 )
 from vllm.model_executor.layers.fused_moe.experts.cpu_moe import (
+    ArmCPUExpertsInt8,
     ArmCPUUnquantizedExperts,
     CPUExpertsInt4,
     CPUExpertsInt8,
     CPUUnquantizedExperts,
+    PowerCPUExpertsInt8,
     PowerCPUUnquantizedExperts,
     X86CPUUnquantizedExperts,
     ZenCPUExpertsInt8,
+)
+from vllm.model_executor.layers.fused_moe.prepare_finalize.no_dp_ep import (
+    MoEPrepareAndFinalizeNoDPEPModular,
 )
 from vllm.model_executor.layers.fused_moe.router.cpu_router import (
     _softmax_topk,
@@ -61,12 +70,17 @@ ACT = [
 GATED_ACT = [act for act in ACT if act.is_gated]
 USE_BIAS = [False, True]
 ISA = ["vec"]
+CLAMP_EXPERTS = [CPUUnquantizedExperts]
 if current_platform.get_cpu_architecture() == CpuArchEnum.ARM:
     ISA.append("neon")
+    CLAMP_EXPERTS.extend([ArmCPUUnquantizedExperts, ArmCPUExpertsInt8])
 if torch.cpu._is_amx_tile_supported():
+    torch.cpu._init_amx()
     ISA.append("amx")
+    CLAMP_EXPERTS.append(X86CPUUnquantizedExperts)
 if current_platform.get_cpu_architecture() == CpuArchEnum.POWERPC:
     ISA.append("vsx")
+    CLAMP_EXPERTS.extend([PowerCPUUnquantizedExperts, PowerCPUExpertsInt8])
 
 DTYPE = [torch.bfloat16]
 
@@ -471,6 +485,62 @@ def _make_moe_config(
         routing_method=RoutingMethodType.Default,
         has_bias=has_bias,
     )
+
+
+def _ref_clamped_silu(gate, up, limit):
+    return torch.nn.functional.silu(gate.clamp(max=limit)) * up.clamp(-limit, limit)
+
+
+@pytest.mark.parametrize("limit", [0.0, 2.0])
+def test_cpu_apply_moe_activation_silu_clamp(limit):
+    gate = torch.tensor([[4.0, -4.0, 0.5]])
+    out = torch.empty_like(gate)
+    apply_moe_activation(
+        MoEActivation.SILU,
+        out,
+        torch.cat([gate, -gate], dim=-1),
+        activation_config=ApplyMoEActivationConfig(clamp_limit=limit),
+    )
+    torch.testing.assert_close(out, _ref_clamped_silu(gate, -gate, limit))
+
+
+@pytest.mark.parametrize("experts_cls", CLAMP_EXPERTS)
+def test_cpu_fused_moe_silu_clamp(default_vllm_config, experts_cls):
+    dim = 128
+    config = _make_moe_config(1, dim, dim, 1, torch.bfloat16, MoEActivation.SILU)
+    config.swiglu_limit = 2.0
+    int8 = experts_cls in (ArmCPUExpertsInt8, PowerCPUExpertsInt8)
+    limit = 1.5 if int8 else config.swiglu_limit
+    eye = torch.eye(dim, dtype=torch.int8 if int8 else torch.bfloat16).unsqueeze(0)
+    layer = _StubMoELayer(torch.cat([eye, -eye], dim=1), eye, config.activation)
+    if int8:
+        quant_config = FusedMoEQuantConfig.make(
+            torch.int8,
+            per_act_token_quant=True,
+            per_out_ch_quant=True,
+            w1_scale=torch.ones(1, 2 * dim),
+            w2_scale=torch.ones(1, dim),
+            gemm1_clamp_limit=limit,
+        )
+    else:
+        quant_config = FusedMoEQuantConfig.make()
+    experts = experts_cls(config, quant_config)
+    experts.process_weights_after_loading(layer)
+    kernel = mk.FusedMoEKernel(MoEPrepareAndFinalizeNoDPEPModular(), experts)
+
+    x = torch.tensor([[4.0], [-4.0], [0.5]]).repeat(1, dim)
+    output = kernel.apply(
+        hidden_states=x.bfloat16(),
+        w1=layer.w13_weight,
+        w2=layer.w2_weight,
+        topk_weights=torch.ones(len(x), 1),
+        topk_ids=torch.zeros(len(x), 1, dtype=torch.int32),
+        activation=config.activation,
+        global_num_experts=1,
+        expert_map=None,
+        apply_router_weight_on_input=False,
+    )
+    torch.testing.assert_close(output, _ref_clamped_silu(x, -x, limit).bfloat16())
 
 
 @pytest.mark.parametrize(

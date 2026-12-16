@@ -347,6 +347,7 @@ class CPUUnquantizedExperts(_CPUPaddedIntermediateMixin, mk.FusedMoEExpertsModul
             activation.value,
             self.isa,
             apply_router_weight_on_input,
+            clamp_limit=self.activation_config.clamp_limit,
         )
 
 
@@ -1445,6 +1446,7 @@ class ArmCPUExpertsInt8(mk.FusedMoEExpertsModular):
             activation.value,
             "neon",
             skip_weighted=apply_router_weight_on_input,
+            clamp_limit=self.activation_config.clamp_limit,
         )
 
 
@@ -1603,6 +1605,7 @@ class PowerCPUExpertsInt8(mk.FusedMoEExpertsModular):
             activation.value,
             "vsx",
             skip_weighted=apply_router_weight_on_input,
+            clamp_limit=self.activation_config.clamp_limit,
         )
 
 
